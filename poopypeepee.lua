@@ -5,14 +5,14 @@
 	  PEE:       Rapid yellow stream forward while holding, yellow on hit
 	  DIARRHEA:  Rapid-fire poop spray while holding, big splat radius, brown + decay
 
-	Left click / P / touch button = fire (hold for pee/diarrhea)
+	Left click / P / touch button = fire (hold for pee/diarrhea)e
 	GUI: mode cycle, DROP, CLEAR, stink toggle
 	Mobile: big touch fire button at bottom center
 	API: getgenv().Poop.Drop() / Clear() / Destroy() / SetMode("POOP"/"PEE"/"DIARRHEA")
 ]]
 
 ----------------------------------------------------------------
--- SETTINGS
+-- SETTINGSeeeeee
 ----------------------------------------------------------------
 local SIZE          = 1.6
 local BEHIND        = 1.5
@@ -36,7 +36,7 @@ local POOP_SPLAT_COUNT = 18   -- normal poop: more bits
 local POOP_SPLAT_MUL   = 2.2  -- normal poop: bigger bits
 local POOP_SPLAT_STAY  = true -- normal poop: bits stay on the ground
 local SPLAT_UP      = 20
-local SPLAT_OUT     = 18
+local SPLAT_OUT     = 18eee
 local BROWN         = Color3.fromRGB(94, 61, 33)
 local YELLOW        = Color3.fromRGB(220, 200, 50)
 local DARK_BROWN    = Color3.fromRGB(70, 45, 20)
@@ -129,10 +129,10 @@ local function parallel(jobs, limit)
 			running = running - 1
 			done = done + 1
 		end)
-	end
+	ende
 	while done < #jobs do task.wait() end
 end
-
+e
 local function send(ep, name, list)
 	local jobs2 = {}
 	for i = 1, #list, BATCH_CHUNK do
@@ -141,7 +141,7 @@ local function send(ep, name, list)
 		table.insert(jobs2, function() ep:InvokeServer(name, chunk) end)
 	end
 	parallel(jobs2, #jobs2)
-end
+ende
 
 local function fire(ep, name, list)
 	task.spawn(function() pcall(function() ep:InvokeServer(name, list) end) end)
