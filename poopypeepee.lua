@@ -30,8 +30,11 @@ local TUMBLE_SPEED  = 14
 
 local SPLAT_RADIUS  = 14
 local SPLAT_COUNT   = 8
-local SPLAT_POOL_SZ = 24
+local SPLAT_POOL_SZ = 64      -- bigger so persistent poop bits don't recycle too fast
 local SPLAT_SIZE    = 0.3
+local POOP_SPLAT_COUNT = 18   -- normal poop: more bits
+local POOP_SPLAT_MUL   = 2.2  -- normal poop: bigger bits
+local POOP_SPLAT_STAY  = true -- normal poop: bits stay on the ground
 local SPLAT_UP      = 20
 local SPLAT_OUT     = 18
 local BROWN         = Color3.fromRGB(94, 61, 33)
@@ -55,6 +58,23 @@ local DIA_LAUNCH_UP  = 50
 local DIA_LAUNCH_FWD = 25
 local DIA_SPLAT_COUNT = 14
 local DIA_SPLAT_RADIUS = 20
+
+-- chasing poop
+local CHASER_POOL    = 4      -- how many chasers can be alive at once
+local CHASER_SIZE    = 2.6
+local CHASE_SPEED    = 42     -- studs/s
+local CHASE_TURN     = 6      -- homing steer rate
+local CHASE_EAT_RAD  = 6      -- radius it deletes builds in its path
+local CHASE_CATCH    = 7      -- distance to the target to "paint" and finish
+local CHASE_TIME     = 25     -- max seconds before it gives up
+local CHASE_DECAY_T  = 2      -- how fast path builds rust away
+
+-- spill (flat puddle on the ground where a shot lands)
+local SPILL_POOL_SZ  = 40
+local SPILL_RADIUS   = 4      -- poop/diarrhea puddle radius (studs)
+local SPILL_PEE_RAD  = 2.5    -- pee puddle radius
+local SPILL_FLAT     = 0.12   -- puddle thickness
+local SPILL_LIFE     = 12     -- seconds before it fades away
 
 ----------------------------------------------------------------
 local Players = game:GetService("Players")
@@ -126,7 +146,7 @@ local ENV = (getgenv and getgenv()) or _G
 local old = ENV.Poop
 if old then pcall(old.Destroy) end
 
-local P = {enabled = true, stinkOn = STINK, mode = "POOP", slots = {}, next = 1, splatParts = {}, splatNext = 1, peeParts = {}, peeNext = 1, holding = false}
+local P = {enabled = true, stinkOn = STINK, mode = "POOP", slots = {}, next = 1, splatParts = {}, splatNext = 1, peeParts = {}, peeNext = 1, spillParts = {}, spillNext = 1, chasers = {}, holding = false}
 ENV.Poop = P
 local function setStatus(s) if P.onStatus then P.onStatus(s) end end
 
@@ -172,6 +192,11 @@ local function buildPool()
 		table.insert(peeDescs, {idx = i, wantSize = V(PEE_SIZE, PEE_SIZE, PEE_SIZE)})
 	end
 
+	local spillDescs = {}
+	for i = 1, SPILL_POOL_SZ do
+		table.insert(spillDescs, {idx = i, wantSize = V(1, 1, 1)})
+	end
+
 	setStatus("Creating parts...")
 	local jobs = {}
 	for _, d in ipairs(descs) do
@@ -183,12 +208,16 @@ local function buildPool()
 	for _, pd in ipairs(peeDescs) do
 		table.insert(jobs, function() pd.part = ep:InvokeServer("CreatePart", "Normal", PARK, workspace) end)
 	end
+	for _, spd in ipairs(spillDescs) do
+		table.insert(jobs, function() spd.part = ep:InvokeServer("CreatePart", "Normal", PARK, workspace) end)
+	end
 	parallel(jobs, #jobs)
 
 	local allParts = {}
 	for _, d in ipairs(descs) do if d.part then table.insert(allParts, d.part) end end
 	for _, sd in ipairs(splatDescs) do if sd.part then table.insert(allParts, sd.part) end end
 	for _, pd in ipairs(peeDescs) do if pd.part then table.insert(allParts, pd.part) end end
+	for _, spd in ipairs(spillDescs) do if spd.part then table.insert(allParts, spd.part) end end
 	if #allParts == 0 then setStatus("F3X made no parts") return false end
 
 	setStatus("Claiming ownership...")
@@ -244,6 +273,19 @@ local function buildPool()
 		end
 	end
 
+	for _, spd in ipairs(spillDescs) do
+		if spd.part then
+			table.insert(resizes, {Part = spd.part, Size = spd.wantSize, CFrame = PARK})
+			table.insert(colors, {Part = spd.part, Color = BROWN})
+			table.insert(mats, {Part = spd.part, Material = Enum.Material.SmoothPlastic, Transparency = 1})
+			table.insert(anchors, {Part = spd.part, Anchored = true})
+			table.insert(cols, {Part = spd.part, CanCollide = false})
+			table.insert(meshCreate, {Part = spd.part})
+			-- flattened sphere = round puddle disc
+			table.insert(meshScale, {Part = spd.part, MeshType = Enum.MeshType.Sphere, Scale = V(SPILL_RADIUS, SPILL_FLAT, SPILL_RADIUS)})
+		end
+	end
+
 	parallel({
 		function() send(ep, "SyncResize", resizes) end,
 		function() send(ep, "SyncColor", colors) end,
@@ -277,6 +319,11 @@ local function buildPool()
 	P.peeParts = {}
 	for _, pd in ipairs(peeDescs) do
 		if pd.part then table.insert(P.peeParts, {part = pd.part}) end
+	end
+
+	P.spillParts = {}
+	for _, spd in ipairs(spillDescs) do
+		if spd.part then table.insert(P.spillParts, {part = spd.part}) end
 	end
 
 	setStatus("Ready. Press P, click, or tap.")
@@ -393,9 +440,10 @@ end
 ----------------------------------------------------------------
 -- SPLAT: scatter small particles outward on impact
 ----------------------------------------------------------------
-local function scatterSplats(ep, landPos, rayParams, count)
+local function scatterSplats(ep, landPos, rayParams, count, stay, sizeMul)
 	if #P.splatParts == 0 then return end
 	count = count or SPLAT_COUNT
+	sizeMul = sizeMul or 1
 	local col = modeColor()
 	local active = {}
 	for i = 1, count do
@@ -416,16 +464,15 @@ local function scatterSplats(ep, landPos, rayParams, count)
 	end
 	if #active == 0 then return end
 
-	local showMats = {}
+	local showMats, showCols, showMesh = {}, {}, {}
 	for _, a in ipairs(active) do
 		table.insert(showMats, {Part = a.part, Material = Enum.Material.SmoothPlastic, Transparency = 0})
-	end
-	local showCols = {}
-	for _, a in ipairs(active) do
 		table.insert(showCols, {Part = a.part, Color = col})
+		table.insert(showMesh, {Part = a.part, MeshType = Enum.MeshType.Sphere, Scale = V(sizeMul, sizeMul, sizeMul)})
 	end
 	fire(ep, "SyncColor", showCols)
 	fire(ep, "SyncMaterial", showMats)
+	fire(ep, "SyncMesh", showMesh)
 
 	local t = 0
 	while t < 3 do
@@ -440,9 +487,11 @@ local function scatterSplats(ep, landPos, rayParams, count)
 				a.pos = prev + a.vel * dt
 				local ray = workspace:Raycast(prev, a.pos - prev, rayParams)
 				if ray then
+					-- flatten onto the ground where it lands so it reads as a splat, not a ball
 					a.pos = ray.Position + V(0, SPLAT_SIZE * 0.5, 0)
 					a.landed = true
 					a.landT = t
+					fire(ep, "SyncMesh", {{Part = a.part, MeshType = Enum.MeshType.Sphere, Scale = V(sizeMul * 1.6, sizeMul * 0.4, sizeMul * 1.6)}})
 				end
 				table.insert(moves, {Part = a.part, CFrame = CF(a.pos)})
 				allDone = false
@@ -454,6 +503,9 @@ local function scatterSplats(ep, landPos, rayParams, count)
 		if allDone then break end
 	end
 
+	-- stay = leave the bits lying where they fell (the pool recycles them as new shots land)
+	if stay then return end
+
 	local parkMoves, hideMats = {}, {}
 	for _, a in ipairs(active) do
 		table.insert(parkMoves, {Part = a.part, CFrame = PARK})
@@ -462,6 +514,54 @@ local function scatterSplats(ep, landPos, rayParams, count)
 	pcall(function()
 		ep:InvokeServer("SyncMove", parkMoves)
 		ep:InvokeServer("SyncMaterial", hideMats)
+	end)
+end
+
+----------------------------------------------------------------
+-- SPILL: flat puddle on the ground where a shot lands
+----------------------------------------------------------------
+local function makeSpill(ep, landPos, normal)
+	if #P.spillParts == 0 then return end
+	local idx = P.spillNext
+	P.spillNext = P.spillNext % #P.spillParts + 1
+	local sp = P.spillParts[idx]
+	if not sp then return end
+	local part = sp.part
+	local col = modeColor()
+	local rad = SPILL_RADIUS
+	if P.mode == "PEE" then rad = SPILL_PEE_RAD
+	elseif P.mode == "POOP" then rad = SPILL_RADIUS * 1.7 end
+	-- lay flat on the surface (align the part's up axis with the surface normal)
+	normal = normal or V(0, 1, 0)
+	local up = normal.Magnitude > 1e-3 and normal.Unit or V(0, 1, 0)
+	local fwd = math.abs(up.Y) > 0.99 and V(1, 0, 0) or up:Cross(V(0, 1, 0)).Unit
+	local rightv = up:Cross(fwd).Unit
+	fwd = rightv:Cross(up).Unit
+	local cf = CFrame.fromMatrix(landPos + up * (SPILL_FLAT * 0.5 + 0.05), rightv, up, -fwd)
+
+	fire(ep, "SyncColor", {{Part = part, Color = col}})
+	fire(ep, "SyncMove", {{Part = part, CFrame = cf}})
+	fire(ep, "SyncMaterial", {{Part = part, Material = Enum.Material.SmoothPlastic, Transparency = 0}})
+
+	task.spawn(function()
+		-- quick grow
+		local gsteps = 6
+		for i = 1, gsteps do
+			local k = i / gsteps
+			fire(ep, "SyncMesh", {{Part = part, MeshType = Enum.MeshType.Sphere, Scale = V(rad * k, SPILL_FLAT, rad * k)}})
+			task.wait(0.03)
+		end
+		task.wait(SPILL_LIFE)
+		-- fade out
+		local fsteps = 10
+		for i = 1, fsteps do
+			fire(ep, "SyncMaterial", {{Part = part, Material = Enum.Material.SmoothPlastic, Transparency = i / fsteps}})
+			task.wait(0.08)
+		end
+		pcall(function()
+			ep:InvokeServer("SyncMove", {{Part = part, CFrame = PARK}})
+			ep:InvokeServer("SyncMaterial", {{Part = part, Material = Enum.Material.SmoothPlastic, Transparency = 1}})
+		end)
 	end)
 end
 
@@ -477,7 +577,8 @@ local function isMine(p)
 	return tag ~= nil and tag.Value == plr.Name and not painted[p] and p.Color:ToHex() ~= BROWN:ToHex()
 end
 
-local function decayParts(ep, parts)
+local function decayParts(ep, parts, decayTime)
+	decayTime = decayTime or DECAY_TIME
 	local anchors, resizes, meshCreate, meshes, colors = {}, {}, {}, {}, {}
 	for _, p in ipairs(parts) do
 		decaying[p] = true
@@ -500,7 +601,7 @@ local function decayParts(ep, parts)
 			if p.Parent then table.insert(mats, {Part = p, Material = Enum.Material.CorrodedMetal, Transparency = i / steps}) end
 		end
 		if #mats > 0 then fire(ep, "SyncMaterial", mats) end
-		task.wait(DECAY_TIME / steps)
+		task.wait(decayTime / steps)
 	end
 	local left = {}
 	for _, p in ipairs(parts) do
@@ -526,6 +627,8 @@ local function colorNearby(ep, landPos, radius)
 	end
 	for _, sp in ipairs(P.splatParts) do ownSet[sp.part] = true end
 	for _, pp in ipairs(P.peeParts) do ownSet[pp.part] = true end
+	for _, sp in ipairs(P.spillParts) do ownSet[sp.part] = true end
+	for _, c in ipairs(P.chasers) do for _, p in ipairs(c.parts) do ownSet[p] = true end end
 
 	local worldParts, mine = {}, {}
 	local charLimbs = {}
@@ -619,8 +722,12 @@ local function allPoolParts()
 	end
 	for _, sp in ipairs(P.splatParts) do table.insert(t, sp.part) end
 	for _, pp in ipairs(P.peeParts) do table.insert(t, pp.part) end
+	for _, sp in ipairs(P.spillParts) do table.insert(t, sp.part) end
+	for _, c in ipairs(P.chasers) do for _, p in ipairs(c.parts) do table.insert(t, p) end end
 	return t
 end
+
+local summonChaser  -- defined below; forward-declared so dropOne can spawn goblins
 
 local function dropOne()
 	local ep, err = getEndpoint()
@@ -696,10 +803,19 @@ local function dropOne()
 				fire(ep, "SyncMove", finalMoves)
 
 				if P.stinkOn and P.mode ~= "PEE" then animateStink(ep, slot, landCF) end
-				local splatCount = P.mode == "DIARRHEA" and DIA_SPLAT_COUNT or SPLAT_COUNT
-				task.spawn(function() scatterSplats(ep, landPos, rayParams, splatCount) end)
-				local splatRad = P.mode == "DIARRHEA" and DIA_SPLAT_RADIUS or SPLAT_RADIUS
-				task.spawn(function() colorNearby(ep, landPos, splatRad) end)
+				if P.mode == "DIARRHEA" then
+					task.spawn(function() scatterSplats(ep, landPos, rayParams, DIA_SPLAT_COUNT) end)
+					task.spawn(function() colorNearby(ep, landPos, DIA_SPLAT_RADIUS) end)
+					-- rarely a small poop goblin crawls out and chases someone
+					if math.random() < 0.12 then
+						task.spawn(function() summonChaser({fromPos = landPos, size = CHASER_SIZE * 0.55, speed = CHASE_SPEED * 0.8}) end)
+					end
+				else
+					-- normal poop: more, bigger bits that stay
+					task.spawn(function() scatterSplats(ep, landPos, rayParams, POOP_SPLAT_COUNT, POOP_SPLAT_STAY, POOP_SPLAT_MUL) end)
+					task.spawn(function() colorNearby(ep, landPos, SPLAT_RADIUS) end)
+				end
+				task.spawn(function() makeSpill(ep, landPos, ray.Normal) end)
 				break
 			end
 
@@ -772,6 +888,7 @@ local function firePeeDrop()
 				local landPos = ray.Position
 				fire(ep, "SyncMove", {{Part = pp.part, CFrame = CF(landPos)}})
 				task.spawn(function() colorNearby(ep, landPos, PEE_RADIUS) end)
+				task.spawn(function() makeSpill(ep, landPos, ray.Normal) end)
 				task.wait(0.3)
 				break
 			end
@@ -781,6 +898,229 @@ local function firePeeDrop()
 			ep:InvokeServer("SyncMove", {{Part = pp.part, CFrame = PARK}})
 			ep:InvokeServer("SyncMaterial", {{Part = pp.part, Material = Enum.Material.Neon, Transparency = 1}})
 		end)
+	end)
+end
+
+----------------------------------------------------------------
+-- CHASING POOP: rolls toward the nearest player, deletes builds in
+-- its path, and brown-paints the target's limbs when it reaches them.
+-- Visual/cosmetic only: it never grabs, flings, or moves a player.
+----------------------------------------------------------------
+-- a chaser = one brown body sphere + two eyes (a little "poop goblin")
+local function buildChasers(ep)
+	if #P.chasers > 0 then return true end
+	local descs = {}
+	for i = 1, CHASER_POOL do
+		descs[i] = {}
+		descs[i].body = nil
+		descs[i].e1 = nil
+		descs[i].e2 = nil
+	end
+	local jobs, flat = {}, {}
+	for i = 1, CHASER_POOL do
+		for _, role in ipairs({"body", "e1", "e2"}) do
+			local entry = {ci = i, role = role}
+			table.insert(flat, entry)
+			table.insert(jobs, function() entry.part = ep:InvokeServer("CreatePart", "Normal", PARK, workspace) end)
+		end
+	end
+	parallel(jobs, #jobs)
+	local allParts = {}
+	for _, e in ipairs(flat) do if e.part then table.insert(allParts, e.part) end end
+	if #allParts == 0 then return false end
+	claimOwnership(allParts)
+	local resizes, colors, mats, anchors, cols, meshC, meshS = {}, {}, {}, {}, {}, {}, {}
+	for _, e in ipairs(flat) do
+		if e.part then
+			local body = e.role == "body"
+			local sz = body and CHASER_SIZE or CHASER_SIZE * 0.22
+			table.insert(resizes, {Part = e.part, Size = V(sz, sz, sz), CFrame = PARK})
+			table.insert(colors, {Part = e.part, Color = body and BROWN or Color3.new(0, 0, 0)})
+			table.insert(mats, {Part = e.part, Material = Enum.Material.SmoothPlastic, Transparency = 1})
+			table.insert(anchors, {Part = e.part, Anchored = true})
+			table.insert(cols, {Part = e.part, CanCollide = false})
+			table.insert(meshC, {Part = e.part})
+			table.insert(meshS, {Part = e.part, MeshType = Enum.MeshType.Sphere, Scale = Vector3.one})
+		end
+	end
+	parallel({
+		function() send(ep, "SyncResize", resizes) end,
+		function() send(ep, "SyncColor", colors) end,
+		function() send(ep, "SyncMaterial", mats) end,
+		function() send(ep, "SyncAnchor", anchors) end,
+		function() send(ep, "SyncCollision", cols) end,
+		function() send(ep, "CreateMeshes", meshC); send(ep, "SyncMesh", meshS) end,
+	}, 6)
+	noShadow(allParts)
+	P.chasers = {}
+	for i = 1, CHASER_POOL do P.chasers[i] = {parts = {}, active = false} end
+	for _, e in ipairs(flat) do
+		if e.part then
+			local c = P.chasers[e.ci]
+			c[e.role] = e.part
+			table.insert(c.parts, e.part)
+		end
+	end
+	return true
+end
+
+local function chaserPartsSet()
+	local s = {}
+	for _, c in ipairs(P.chasers) do
+		for _, p in ipairs(c.parts) do s[p] = true end
+	end
+	return s
+end
+
+-- nearest OTHER player's character + HRP
+local function nearestTarget(fromPos)
+	local best, bestD = nil, math.huge
+	for _, other in ipairs(Players:GetPlayers()) do
+		if other ~= plr and other.Character then
+			local hrp = other.Character:FindFirstChild("HumanoidRootPart")
+			local hum = other.Character:FindFirstChildOfClass("Humanoid")
+			if hrp and hum and hum.Health > 0 then
+				local d = (hrp.Position - fromPos).Magnitude
+				if d < bestD then best, bestD = other, d end
+			end
+		end
+	end
+	return best
+end
+
+-- paint a character's limbs brown (never HRP), cosmetic only
+local function paintTarget(ep, char)
+	local limbs = {}
+	for _, p in ipairs(char:GetDescendants()) do
+		if p:IsA("BasePart") and p.Name ~= "HumanoidRootPart" then table.insert(limbs, p) end
+	end
+	if #limbs == 0 then return end
+	pcall(function()
+		ep:InvokeServer("CreateGroup", limbs, "Pooped", char)
+		task.wait(0.1)
+		claimOwnership(limbs)
+		noShadow(limbs)
+		local clrs = {}
+		for _, p in ipairs(limbs) do table.insert(clrs, {Part = p, Color = BROWN}) end
+		send(ep, "SyncColor", clrs)
+	end)
+end
+
+function summonChaser(opts)
+	opts = opts or {}
+	local ep, err = getEndpoint()
+	if not ep then setStatus(err) return end
+	if #P.slots == 0 then
+		setStatus("Setting up...")
+		if not buildPool() then return end
+	end
+	if not buildChasers(ep) then setStatus("No chaser parts") return end
+
+	local char = plr.Character
+	local myHrp = char and char:FindFirstChild("HumanoidRootPart")
+	local origin = opts.fromPos or (myHrp and myHrp.Position) or V(0, 10, 0)
+
+	local target = nearestTarget(origin)
+	if not target then setStatus("No one to chase") return end
+
+	-- grab a free chaser
+	local c
+	for _, cc in ipairs(P.chasers) do if not cc.active then c = cc break end end
+	if not c then setStatus("All chasers are out") return end
+	c.active = true
+
+	local size = opts.size or CHASER_SIZE
+	local speed = opts.speed or CHASE_SPEED
+	local scale = size / CHASER_SIZE
+
+	-- resize for this run (goblins are smaller) + show
+	local showMats, showMesh = {}, {}
+	for _, p in ipairs(c.parts) do
+		table.insert(showMats, {Part = p, Material = Enum.Material.SmoothPlastic, Transparency = 0})
+		local body = (p == c.body)
+		table.insert(showMesh, {Part = p, MeshType = Enum.MeshType.Sphere, Scale = V(scale, scale, scale) * (body and 1 or 0.22)})
+	end
+	fire(ep, "SyncMaterial", showMats)
+	fire(ep, "SyncMesh", showMesh)
+
+	setStatus("Chasing " .. target.Name .. "!")
+
+	task.spawn(function()
+		local pos = origin + V(0, size * 0.5, 0)
+		local dir = V(0, 0, -1)
+		local eaten = setmetatable({}, {__mode = "k"})
+		local chaserSet = chaserPartsSet()
+		local t = 0
+		while t < CHASE_TIME and c.active do
+			local dt = task.wait()
+			t = t + dt
+			local tc = target.Character
+			local hrp = tc and tc:FindFirstChild("HumanoidRootPart")
+			local hum = tc and tc:FindFirstChildOfClass("Humanoid")
+			if not hrp or not hum or hum.Health <= 0 then break end
+
+			local want = (hrp.Position - pos)
+			local dist = want.Magnitude
+			if dist < CHASE_CATCH then
+				paintTarget(ep, tc)
+				break
+			end
+			-- home toward target (smooth turn)
+			local wantDir = want.Unit
+			dir = (dir + (wantDir - dir) * math.clamp(CHASE_TURN * dt, 0, 1))
+			dir = dir.Magnitude > 1e-3 and dir.Unit or wantDir
+			pos = pos + dir * speed * dt
+
+			-- move the goblin (eyes face travel direction)
+			local faceCF = CFrame.lookAt(pos, pos + dir)
+			local moves = { {Part = c.body, CFrame = CF(pos)} }
+			if c.e1 then table.insert(moves, {Part = c.e1, CFrame = faceCF * CF(-0.28 * size, 0.12 * size, -0.42 * size)}) end
+			if c.e2 then table.insert(moves, {Part = c.e2, CFrame = faceCF * CF(0.28 * size, 0.12 * size, -0.42 * size)}) end
+			fire(ep, "SyncMove", moves)
+
+			-- eat builds in its path
+			local ok, found = pcall(function() return workspace:GetPartBoundsInRadius(pos, CHASE_EAT_RAD) end)
+			if ok and found then
+				local batch = {}
+				for _, bp in ipairs(found) do
+					if bp:IsA("BasePart") and not eaten[bp] and not decaying[bp]
+						and bp ~= workspace.Terrain and not bp:IsDescendantOf(workspace.Terrain)
+						and not chaserSet[bp] then
+						-- skip our own pool parts
+						local ours = false
+						for _, c2 in ipairs(P.chasers) do for _, pp in ipairs(c2.parts) do if pp == bp then ours = true end end end
+						-- skip any character (bodies are only painted at the end, never deleted)
+						local inChar = bp:FindFirstAncestorOfClass("Model") and bp:FindFirstAncestorOfClass("Model"):FindFirstChildOfClass("Humanoid")
+						if not ours and not inChar then
+							eaten[bp] = true
+							table.insert(batch, bp)
+						end
+					end
+				end
+				if #batch > 0 then
+					task.spawn(function()
+						pcall(function()
+							local g = ep:InvokeServer("CreateGroup", batch, "Eaten", workspace)
+							if g and g.Parent then ep:InvokeServer("Ungroup", {g}) end
+							claimOwnership(batch)
+							decayParts(ep, batch, CHASE_DECAY_T)
+						end)
+					end)
+				end
+			end
+		end
+
+		-- despawn
+		c.active = false
+		pcall(function()
+			local hide = {}
+			for _, p in ipairs(c.parts) do table.insert(hide, {Part = p, Material = Enum.Material.SmoothPlastic, Transparency = 1}) end
+			ep:InvokeServer("SyncMaterial", hide)
+			local park = {}
+			for _, p in ipairs(c.parts) do table.insert(park, {Part = p, CFrame = PARK}) end
+			ep:InvokeServer("SyncMove", park)
+		end)
+		if P.onStatus then setStatus("Ready. Press P, click, or tap.") end
 	end)
 end
 
@@ -824,6 +1164,7 @@ function P.HitAt(pos)
 	local ep = getEndpoint()
 	if ep then colorNearby(ep, pos) end
 end
+function P.Summon(opts) summonChaser(opts) end
 function P.SetMode(m)
 	m = string.upper(m or "POOP")
 	if m == "PEE" or m == "DIARRHEA" or m == "POOP" then
@@ -858,6 +1199,10 @@ function P.Clear()
 			table.insert(moves, {Part = pp.part, CFrame = PARK})
 			table.insert(mats, {Part = pp.part, Material = Enum.Material.Neon, Transparency = 1})
 		end
+		for _, sp in ipairs(P.spillParts) do
+			table.insert(moves, {Part = sp.part, CFrame = PARK})
+			table.insert(mats, {Part = sp.part, Material = Enum.Material.SmoothPlastic, Transparency = 1})
+		end
 		if #moves > 0 then
 			pcall(function()
 				ep:InvokeServer("SyncMove", moves)
@@ -878,11 +1223,16 @@ function P.Destroy()
 		end
 		for _, sp in ipairs(P.splatParts) do table.insert(all, sp.part) end
 		for _, pp in ipairs(P.peeParts) do table.insert(all, pp.part) end
+		for _, sp in ipairs(P.spillParts) do table.insert(all, sp.part) end
+		for _, c in ipairs(P.chasers) do for _, p in ipairs(c.parts) do table.insert(all, p) end end
 		if #all > 0 then pcall(function() ep:InvokeServer("Remove", all) end) end
 	end
 	P.slots = {}
 	P.splatParts = {}
 	P.peeParts = {}
+	P.spillParts = {}
+	for _, c in ipairs(P.chasers) do c.active = false end
+	P.chasers = {}
 	if P.gui then pcall(function() P.gui:Destroy() end) end
 	if P.conn then P.conn:Disconnect() end
 	if P.touchConn then P.touchConn:Disconnect() end
@@ -899,7 +1249,7 @@ if not gui.Parent then gui.Parent = plr:WaitForChild("PlayerGui") end
 P.gui = gui
 
 local frame = Instance.new("Frame")
-frame.Size, frame.Position = UDim2.fromOffset(170, 210), UDim2.new(0, 20, 0.5, -105)
+frame.Size, frame.Position = UDim2.fromOffset(170, 248), UDim2.new(0, 20, 0.5, -124)
 frame.BackgroundColor3, frame.BorderSizePixel, frame.Active, frame.Draggable = Color3.fromRGB(24, 26, 30), 0, true, true
 frame.Parent = gui
 Instance.new("UICorner", frame).CornerRadius = UDim.new(0, 10)
@@ -911,7 +1261,7 @@ title.Text = "POOP"
 title.Parent = frame
 
 local statusLbl = Instance.new("TextLabel")
-statusLbl.Size, statusLbl.Position, statusLbl.BackgroundTransparency = UDim2.new(1, -20, 0, 30), UDim2.fromOffset(10, 176), 1
+statusLbl.Size, statusLbl.Position, statusLbl.BackgroundTransparency = UDim2.new(1, -20, 0, 30), UDim2.fromOffset(10, 214), 1
 statusLbl.Font, statusLbl.TextSize, statusLbl.TextColor3 = Enum.Font.Code, 11, Color3.fromRGB(180, 180, 190)
 statusLbl.TextWrapped, statusLbl.TextXAlignment = true, Enum.TextXAlignment.Left
 statusLbl.Text = "Press P, click, or tap."
@@ -989,6 +1339,10 @@ P.onEnableChange = function()
 	enableBtn.BackgroundColor3 = P.enabled and Color3.fromRGB(70, 140, 70) or Color3.fromRGB(110, 60, 60)
 end
 
+button("SUMMON CHASER (G)", 10, 180, 150, Color3.fromRGB(120, 80, 150), function()
+	task.spawn(function() summonChaser() end)
+end).TextSize = 11
+
 ----------------------------------------------------------------
 -- MOBILE TOUCH BUTTONS (fire + mode)
 ----------------------------------------------------------------
@@ -1037,6 +1391,10 @@ P.conn = UIS.InputBegan:Connect(function(input, gp)
 	end
 	if input.KeyCode == Enum.KeyCode.N then
 		P.SetEnabled(not P.enabled)
+		return
+	end
+	if input.KeyCode == Enum.KeyCode.G then
+		task.spawn(function() summonChaser() end)
 		return
 	end
 	if input.KeyCode == DROP_KEY or input.UserInputType == Enum.UserInputType.MouseButton1 then
