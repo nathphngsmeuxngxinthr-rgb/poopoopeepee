@@ -222,6 +222,7 @@ local function buildPool()
 
 	setStatus("Claiming ownership...")
 	claimOwnership(allParts)
+	noShadow(allParts)
 
 	setStatus("Styling...")
 	local resizes, colors, mats, anchors, cols = {}, {}, {}, {}, {}
@@ -389,6 +390,7 @@ local function buildOneSlot(ep)
 	for _, d in ipairs(descs) do if d.part then table.insert(allParts, d.part) end end
 	if #allParts == 0 then return nil end
 	claimOwnership(allParts)
+	noShadow(allParts)
 	local resizes, colors, mats, anchors, cols = {}, {}, {}, {}, {}
 	local meshCreate, meshScale = {}, {}
 	for _, d in ipairs(descs) do
