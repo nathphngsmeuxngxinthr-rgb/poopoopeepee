@@ -69,6 +69,11 @@ local CHASE_CATCH    = 7      -- distance to the target to "paint" and finish
 local CHASE_TIME     = 25     -- max seconds before it gives up
 local CHASE_DECAY_T  = 2      -- how fast path builds rust away
 
+-- blast shockwave (white ForceField sphere that expands on landing)
+local BLAST_POOL_SZ  = 10
+local BLAST_TIME     = 0.4    -- seconds to expand
+local BLAST_WHITE    = Color3.fromRGB(255, 255, 255)
+
 -- spill (flat puddle on the ground where a shot lands)
 local SPILL_POOL_SZ  = 40
 local SPILL_RADIUS   = 4      -- poop/diarrhea puddle radius (studs)
@@ -146,7 +151,7 @@ local ENV = (getgenv and getgenv()) or _G
 local old = ENV.Poop
 if old then pcall(old.Destroy) end
 
-local P = {enabled = true, stinkOn = STINK, mode = "POOP", slots = {}, next = 1, splatParts = {}, splatNext = 1, peeParts = {}, peeNext = 1, spillParts = {}, spillNext = 1, chasers = {}, holding = false}
+local P = {enabled = true, stinkOn = STINK, mode = "POOP", slots = {}, next = 1, splatParts = {}, splatNext = 1, peeParts = {}, peeNext = 1, spillParts = {}, spillNext = 1, blastParts = {}, blastNext = 1, chasers = {}, holding = false}
 ENV.Poop = P
 local function setStatus(s) if P.onStatus then P.onStatus(s) end end
 
@@ -197,6 +202,11 @@ local function buildPool()
 		table.insert(spillDescs, {idx = i, wantSize = V(1, 1, 1)})
 	end
 
+	local blastDescs = {}
+	for i = 1, BLAST_POOL_SZ do
+		table.insert(blastDescs, {idx = i, wantSize = V(1, 1, 1)})
+	end
+
 	setStatus("Creating parts...")
 	local jobs = {}
 	for _, d in ipairs(descs) do
@@ -211,6 +221,9 @@ local function buildPool()
 	for _, spd in ipairs(spillDescs) do
 		table.insert(jobs, function() spd.part = ep:InvokeServer("CreatePart", "Normal", PARK, workspace) end)
 	end
+	for _, bd in ipairs(blastDescs) do
+		table.insert(jobs, function() bd.part = ep:InvokeServer("CreatePart", "Normal", PARK, workspace) end)
+	end
 	parallel(jobs, #jobs)
 
 	local allParts = {}
@@ -218,6 +231,7 @@ local function buildPool()
 	for _, sd in ipairs(splatDescs) do if sd.part then table.insert(allParts, sd.part) end end
 	for _, pd in ipairs(peeDescs) do if pd.part then table.insert(allParts, pd.part) end end
 	for _, spd in ipairs(spillDescs) do if spd.part then table.insert(allParts, spd.part) end end
+	for _, bd in ipairs(blastDescs) do if bd.part then table.insert(allParts, bd.part) end end
 	if #allParts == 0 then setStatus("F3X made no parts") return false end
 
 	setStatus("Claiming ownership...")
@@ -287,6 +301,18 @@ local function buildPool()
 		end
 	end
 
+	for _, bd in ipairs(blastDescs) do
+		if bd.part then
+			table.insert(resizes, {Part = bd.part, Size = bd.wantSize, CFrame = PARK})
+			table.insert(colors, {Part = bd.part, Color = BLAST_WHITE})
+			table.insert(mats, {Part = bd.part, Material = Enum.Material.ForceField, Transparency = 1})
+			table.insert(anchors, {Part = bd.part, Anchored = true})
+			table.insert(cols, {Part = bd.part, CanCollide = false})
+			table.insert(meshCreate, {Part = bd.part})
+			table.insert(meshScale, {Part = bd.part, MeshType = Enum.MeshType.Sphere, Scale = Vector3.one})
+		end
+	end
+
 	parallel({
 		function() send(ep, "SyncResize", resizes) end,
 		function() send(ep, "SyncColor", colors) end,
@@ -325,6 +351,11 @@ local function buildPool()
 	P.spillParts = {}
 	for _, spd in ipairs(spillDescs) do
 		if spd.part then table.insert(P.spillParts, {part = spd.part}) end
+	end
+
+	P.blastParts = {}
+	for _, bd in ipairs(blastDescs) do
+		if bd.part then table.insert(P.blastParts, {part = bd.part}) end
 	end
 
 	setStatus("Ready. Press P, click, or tap.")
@@ -567,6 +598,37 @@ local function makeSpill(ep, landPos, normal)
 	end)
 end
 
+-- white ForceField shockwave sphere that expands from the landing point
+local function makeBlast(ep, landPos, radius)
+	if #P.blastParts == 0 then return end
+	local idx = P.blastNext
+	P.blastNext = P.blastNext % #P.blastParts + 1
+	local bp = P.blastParts[idx]
+	if not bp then return end
+	local part = bp.part
+	radius = radius or SPLAT_RADIUS
+	local center = landPos + V(0, radius * 0.4, 0)
+	fire(ep, "SyncMove", {{Part = part, CFrame = CF(center)}})
+	fire(ep, "SyncMesh", {{Part = part, MeshType = Enum.MeshType.Sphere, Scale = V(0.2, 0.2, 0.2)}})
+	fire(ep, "SyncMaterial", {{Part = part, Material = Enum.Material.ForceField, Transparency = 0.2}})
+
+	task.spawn(function()
+		local t = 0
+		while t < BLAST_TIME do
+			local dt = task.wait()
+			t = t + dt
+			local k = math.min(t / BLAST_TIME, 1)
+			local dia = 2 * radius * k
+			fire(ep, "SyncMesh", {{Part = part, MeshType = Enum.MeshType.Sphere, Scale = V(dia, dia, dia)}})
+			fire(ep, "SyncMaterial", {{Part = part, Material = Enum.Material.ForceField, Transparency = 0.2 + 0.8 * k}})
+		end
+		pcall(function()
+			ep:InvokeServer("SyncMove", {{Part = part, CFrame = PARK}})
+			ep:InvokeServer("SyncMaterial", {{Part = part, Material = Enum.Material.ForceField, Transparency = 1}})
+		end)
+	end)
+end
+
 ----------------------------------------------------------------
 -- DECAY: your own builds only
 ----------------------------------------------------------------
@@ -630,6 +692,7 @@ local function colorNearby(ep, landPos, radius)
 	for _, sp in ipairs(P.splatParts) do ownSet[sp.part] = true end
 	for _, pp in ipairs(P.peeParts) do ownSet[pp.part] = true end
 	for _, sp in ipairs(P.spillParts) do ownSet[sp.part] = true end
+	for _, bp in ipairs(P.blastParts) do ownSet[bp.part] = true end
 	for _, c in ipairs(P.chasers) do for _, p in ipairs(c.parts) do ownSet[p] = true end end
 
 	local worldParts, mine = {}, {}
@@ -725,6 +788,7 @@ local function allPoolParts()
 	for _, sp in ipairs(P.splatParts) do table.insert(t, sp.part) end
 	for _, pp in ipairs(P.peeParts) do table.insert(t, pp.part) end
 	for _, sp in ipairs(P.spillParts) do table.insert(t, sp.part) end
+	for _, bp in ipairs(P.blastParts) do table.insert(t, bp.part) end
 	for _, c in ipairs(P.chasers) do for _, p in ipairs(c.parts) do table.insert(t, p) end end
 	return t
 end
@@ -817,6 +881,8 @@ local function dropOne()
 					task.spawn(function() scatterSplats(ep, landPos, rayParams, POOP_SPLAT_COUNT, POOP_SPLAT_STAY, POOP_SPLAT_MUL) end)
 					task.spawn(function() colorNearby(ep, landPos, SPLAT_RADIUS) end)
 				end
+				local blastRad = P.mode == "DIARRHEA" and DIA_SPLAT_RADIUS or SPLAT_RADIUS
+				task.spawn(function() makeBlast(ep, landPos, blastRad) end)
 				task.spawn(function() makeSpill(ep, landPos, ray.Normal) end)
 				break
 			end
@@ -1205,6 +1271,10 @@ function P.Clear()
 			table.insert(moves, {Part = sp.part, CFrame = PARK})
 			table.insert(mats, {Part = sp.part, Material = Enum.Material.SmoothPlastic, Transparency = 1})
 		end
+		for _, bp in ipairs(P.blastParts) do
+			table.insert(moves, {Part = bp.part, CFrame = PARK})
+			table.insert(mats, {Part = bp.part, Material = Enum.Material.ForceField, Transparency = 1})
+		end
 		if #moves > 0 then
 			pcall(function()
 				ep:InvokeServer("SyncMove", moves)
@@ -1226,6 +1296,7 @@ function P.Destroy()
 		for _, sp in ipairs(P.splatParts) do table.insert(all, sp.part) end
 		for _, pp in ipairs(P.peeParts) do table.insert(all, pp.part) end
 		for _, sp in ipairs(P.spillParts) do table.insert(all, sp.part) end
+		for _, bp in ipairs(P.blastParts) do table.insert(all, bp.part) end
 		for _, c in ipairs(P.chasers) do for _, p in ipairs(c.parts) do table.insert(all, p) end end
 		if #all > 0 then pcall(function() ep:InvokeServer("Remove", all) end) end
 	end
@@ -1233,6 +1304,7 @@ function P.Destroy()
 	P.splatParts = {}
 	P.peeParts = {}
 	P.spillParts = {}
+	P.blastParts = {}
 	for _, c in ipairs(P.chasers) do c.active = false end
 	P.chasers = {}
 	if P.gui then pcall(function() P.gui:Destroy() end) end
